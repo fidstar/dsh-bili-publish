@@ -10,6 +10,9 @@ const SUBMIT_API = 'https://member.bilibili.com/x/vu/web/add/v3'
 const COVER_API = 'https://member.bilibili.com/x/vu/web/cover/up'
 const PREDICT_API = 'https://member.bilibili.com/x/vupre/web/archive/types/predict'
 const NAV_API = 'https://api.bilibili.com/x/web-interface/nav'
+const GAIA_REGISTER_API = 'https://api.bilibili.com/x/gaia-vgate/v1/register'
+const GAIA_SEND_MSG_API = 'https://api.bilibili.com/x/gaia-vgate/v1/sendMsg'
+const GAIA_VALIDATE_API = 'https://api.bilibili.com/x/gaia-vgate/v1/validate'
 
 const WBI_MIXIN_TABLE = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -74,6 +77,185 @@ function shorten(value, max = 240) {
   return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
+const TRACE_BODY_LIMIT = 4000
+const SENSITIVE_TRACE_KEY =
+  /^(?:cookie|set-cookie|csrf|auth|x-upos-auth|authorization|upload_?id|w_rid|sessdata|bili_jct|dedeuserid__ckmd5|bili_ticket|access_key|access_token|refresh_token|token|validate|seccode|grisk_id|gaia_vtoken|v_voucher|x-bili-gaia-vvoucher|x-bili-gaia-vtoken)$/i
+
+function redactTraceString(value) {
+  return String(value ?? '')
+    .replace(
+      /((?:SESSDATA|bili_jct|DedeUserID__ckMd5|DedeUserID|sid|bili_ticket)\s*=\s*)[^;\s\r\n]+/gi,
+      '$1***',
+    )
+    .replace(/((?:csrf|auth|x-upos-auth|gaia_vtoken|grisk_id|validate|seccode|v_voucher|x-bili-gaia-vtoken)\s*[=:]\s*)[^\s&,;"'}]+/gi, '$1***')
+}
+
+function sanitizeTraceValue(value, key) {
+  if (key && SENSITIVE_TRACE_KEY.test(key)) return '***'
+  if (key && /^code$/i.test(key) && typeof value === 'string' && /^\d{4,8}$/.test(value.trim())) {
+    return '***'
+  }
+  if (typeof value === 'string') {
+    if (/^data:image\//i.test(value)) {
+      const comma = value.indexOf(',')
+      return comma >= 0 ? `${value.slice(0, comma + 1)}<已隐藏 ${value.length} 字符>` : '<图片数据已隐藏>'
+    }
+    return redactTraceString(value)
+  }
+  if (Array.isArray(value)) return value.map((item) => sanitizeTraceValue(item))
+  if (value && typeof value === 'object') {
+    const result = {}
+    for (const [itemKey, item] of Object.entries(value)) {
+      result[itemKey] = sanitizeTraceValue(item, itemKey)
+    }
+    return result
+  }
+  return value
+}
+
+function sanitizeTraceUrl(rawUrl) {
+  try {
+    const url = new URL(String(rawUrl))
+    for (const key of [...url.searchParams.keys()]) {
+      if (SENSITIVE_TRACE_KEY.test(key)) {
+        url.searchParams.set(key, '***')
+        continue
+      }
+      const value = url.searchParams.get(key)
+      if (value && /^data:image\//i.test(value)) url.searchParams.set(key, '<图片数据已隐藏>')
+    }
+    return url.toString()
+  } catch {
+    return redactTraceString(rawUrl)
+  }
+}
+
+function sanitizeTraceHeaders(headers) {
+  if (!headers) return undefined
+  const entries = typeof headers.entries === 'function'
+    ? [...headers.entries()]
+    : Object.entries(headers)
+  const result = {}
+  for (const [key, value] of entries) {
+    result[key] = SENSITIVE_TRACE_KEY.test(key) ? '***' : redactTraceString(value)
+  }
+  return result
+}
+
+function binaryBodySummary(body) {
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(body)) return { binaryBytes: body.length }
+  if (body instanceof ArrayBuffer) return { binaryBytes: body.byteLength }
+  if (ArrayBuffer.isView(body)) return { binaryBytes: body.byteLength }
+  if (typeof body === 'string') return { binaryBytes: Buffer.byteLength(body) }
+  return { binaryBytes: 0 }
+}
+
+function summarizeTraceRequestBody(body) {
+  if (body === undefined || body === null) return undefined
+  if (typeof body === 'string') {
+    try {
+      const parsed = JSON.parse(body)
+      if (parsed && typeof parsed === 'object') return sanitizeTraceValue(parsed)
+    } catch {
+      // 不是 JSON，继续尝试表单
+    }
+    try {
+      const entries = [...new URLSearchParams(body).entries()]
+      if (entries.length > 0) return sanitizeTraceValue(Object.fromEntries(entries))
+    } catch {
+      // 不是表单
+    }
+    return redactTraceString(body)
+  }
+  if (body instanceof URLSearchParams) {
+    return sanitizeTraceValue(Object.fromEntries(body.entries()))
+  }
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(body)) return { binaryBytes: body.length }
+  if (body instanceof ArrayBuffer) return { binaryBytes: body.byteLength }
+  if (ArrayBuffer.isView(body)) return { binaryBytes: body.byteLength }
+  if (typeof body === 'object') return sanitizeTraceValue(body)
+  return redactTraceString(body)
+}
+
+function summarizeTraceResponseBody(value) {
+  const sanitized = typeof value === 'string'
+    ? redactTraceString(value)
+    : sanitizeTraceValue(value)
+  if (typeof sanitized === 'string' && sanitized.length > TRACE_BODY_LIMIT) {
+    return `${sanitized.slice(0, TRACE_BODY_LIMIT)}…（共 ${sanitized.length} 字符）`
+  }
+  return sanitized
+}
+
+async function tracedFetch(url, options, {
+  stage,
+  timeoutMs = 45000,
+  signal,
+  trace,
+  binaryBody = false,
+  attempt,
+} = {}) {
+  const startedAt = Date.now()
+  const headers = sanitizeTraceHeaders(options?.headers)
+  const requestBody = binaryBody
+    ? binaryBodySummary(options?.body)
+    : summarizeTraceRequestBody(options?.body)
+  const snapshot = {
+    stage,
+    method: String(options?.method || 'GET').toUpperCase(),
+    url: sanitizeTraceUrl(url),
+    ...(headers ? { headers } : {}),
+    ...(requestBody !== undefined ? { requestBody } : {}),
+    ...(attempt !== undefined ? { attempt } : {}),
+  }
+
+  let res
+  try {
+    res = await fetchWithTimeout(url, options, timeoutMs, signal)
+  } catch (err) {
+    if (isAbortError(err) && signal?.aborted) throw abortError()
+    const message = redactTraceString(networkMessage(err))
+    trace?.({ ...snapshot, elapsedMs: Date.now() - startedAt, error: message })
+    throw new BiliError(`${stage}失败：网络请求异常（${message}）`, {
+      stage,
+      retryable: true,
+    })
+  }
+
+  let text
+  try {
+    text = await res.text()
+  } catch (err) {
+    const message = redactTraceString(networkMessage(err))
+    trace?.({
+      ...snapshot,
+      status: res.status,
+      responseHeaders: sanitizeTraceHeaders(res.headers),
+      elapsedMs: Date.now() - startedAt,
+      error: message,
+    })
+    throw new BiliError(`${stage}失败：读取响应异常（${message}）`, {
+      stage,
+      retryable: true,
+    })
+  }
+
+  let json
+  try {
+    json = JSON.parse(text)
+  } catch {
+    json = undefined
+  }
+  trace?.({
+    ...snapshot,
+    status: res.status,
+    responseHeaders: sanitizeTraceHeaders(res.headers),
+    responseBody: summarizeTraceResponseBody(json ?? text),
+    elapsedMs: Date.now() - startedAt,
+  })
+  return { res, text, json }
+}
+
 function bodyFailure(body, stage) {
   const code = body?.code
   const message = body?.message || body?.msg || ''
@@ -85,45 +267,45 @@ function bodyFailure(body, stage) {
   })
 }
 
-async function readBody(res, stage) {
-  let text
-  try {
-    text = await res.text()
-  } catch (err) {
-    throw new BiliError(`${stage}失败：读取响应异常（${networkMessage(err)}）`, {
-      stage,
-      retryable: true,
-    })
-  }
-  try {
-    return { text, json: JSON.parse(text) }
-  } catch {
-    return { text, json: undefined }
-  }
+function isUploadTooFastError(err) {
+  return err instanceof BiliError && (
+    err.httpStatus === 406
+    || err.code === 601
+    || err.code === 406
+    || /上传视频过快/.test(err.message)
+  )
 }
 
-async function requestJson(url, options, { stage, timeoutMs = 45000, signal }) {
-  let res
-  try {
-    res = await fetchWithTimeout(url, options, timeoutMs, signal)
-  } catch (err) {
-    if (isAbortError(err) && signal?.aborted) throw abortError()
-    throw new BiliError(`${stage}失败：网络请求异常（${networkMessage(err)}）`, {
-      stage,
-      retryable: true,
-    })
-  }
-  const { text, json } = await readBody(res, stage)
+function extractGaiaVoucher(err) {
+  const body = err?.body
+  const voucher = body?.detail?.v_voucher
+    || body?.data?.v_voucher
+    || body?.v_voucher
+    || err?.responseHeaders?.get?.('x-bili-gaia-vvoucher')
+  return typeof voucher === 'string' && voucher.trim() ? voucher.trim() : ''
+}
+
+async function requestJson(url, options, { stage, timeoutMs = 45000, signal, trace }) {
+  const { res, text, json } = await tracedFetch(url, options, {
+    stage,
+    timeoutMs,
+    signal,
+    trace,
+  })
   if (!res.ok) {
     const hint = json && typeof json === 'object'
       ? [json.code, json.message || json.msg].filter((v) => v !== undefined && v !== '').join(' ')
       : shorten(text, 120)
-    throw new BiliError(`${stage}失败：HTTP ${res.status}${hint ? `（${hint}）` : ''}`, {
+    const error = new BiliError(`${stage}失败：HTTP ${res.status}${hint ? `（${hint}）` : ''}`, {
       stage,
       code: typeof json?.code === 'number' ? json.code : undefined,
       retryable: res.status >= 500 || res.status === 429,
       httpStatus: res.status,
     })
+    // 保留已脱敏前拦截的原始业务响应，供调用方读取 B 站风控下发的 detail.v_voucher 等字段。
+    error.body = json ?? text
+    error.responseHeaders = res.headers
+    throw error
   }
   if (!json || typeof json !== 'object') {
     throw new BiliError(`${stage}失败：服务器返回的不是 JSON（${shorten(text, 120)}）`, {
@@ -247,13 +429,28 @@ export function extractWbiKeys(navBody) {
 }
 
 export class BiliClient {
-  constructor({ cookie, csrf, uid, retryBackoffMs } = {}) {
+  constructor({ cookie, csrf, uid, retryBackoffMs, onTrace, captchaSolver, captchaTimeoutMs } = {}) {
     this.cookie = cookie || ''
     this.csrf = csrf || ''
     this.uid = uid
+    this.captchaSolver = typeof captchaSolver === 'function' ? captchaSolver : undefined
+    this.captchaTimeoutMs = Number.isFinite(captchaTimeoutMs) && captchaTimeoutMs > 0
+      ? captchaTimeoutMs
+      : 5 * 60 * 1000
     this.retryBackoffMs = Number.isFinite(retryBackoffMs) && retryBackoffMs >= 0
       ? retryBackoffMs
       : PART_RETRY_BACKOFF_MS
+    this.traceSeq = 0
+    this.trace = typeof onTrace === 'function'
+      ? (event) => {
+          this.traceSeq += 1
+          try {
+            onTrace({ seq: this.traceSeq, ...event })
+          } catch {
+            // 调试回调不能影响上传
+          }
+        }
+      : undefined
   }
 
   headers(extra = {}) {
@@ -264,7 +461,7 @@ export class BiliClient {
       Origin: 'https://member.bilibili.com',
       ...extra,
     }
-    if (this.cookie) headers.Cookie = this.cookie
+    if (this.cookie && headers.Cookie === undefined) headers.Cookie = this.cookie
     return headers
   }
 
@@ -272,7 +469,7 @@ export class BiliClient {
     return requestJson(NAV_API, {
       method: 'GET',
       headers: this.headers({ Referer: 'https://www.bilibili.com/' }),
-    }, { stage: '账号检查', timeoutMs: 25000, signal })
+    }, { stage: '账号检查', timeoutMs: 25000, signal, trace: this.trace })
   }
 
   async predictType(title, { signal } = {}) {
@@ -284,7 +481,7 @@ export class BiliClient {
         headers: this.headers({ 'Content-Type': 'application/x-www-form-urlencoded' }),
         body: form,
       },
-      { stage: '预测稿件分区', timeoutMs: 30000, signal },
+      { stage: '预测稿件分区', timeoutMs: 30000, signal, trace: this.trace },
     )
     if (body.code !== 0) throw bodyFailure(body, '预测稿件分区')
     const items = Array.isArray(body.data) ? body.data : []
@@ -325,7 +522,7 @@ export class BiliClient {
         headers: this.headers({ 'Content-Type': 'application/x-www-form-urlencoded' }),
         body: form,
       },
-      { stage: '封面上传', timeoutMs: 60000, signal },
+      { stage: '封面上传', timeoutMs: 60000, signal, trace: this.trace },
     )
     if (body.code !== 0) throw bodyFailure(body, '封面上传')
     const url = String(body.data?.url || '')
@@ -501,23 +698,28 @@ export class BiliClient {
     }
     let body
     try {
-      body = await requestJson(`${TICKET_API}?${headerUrl(params).slice(1)}`, {
-        method: 'GET',
-        headers: this.headers({ Referer: 'https://www.bilibili.com/' }),
-      }, { stage: '申请上传凭据', timeoutMs: 30000, signal })
+      body = await this._preupload(params, signal)
     } catch (err) {
-      if (err instanceof BiliError && (
-        err.httpStatus === 406
-        || err.code === 601
-        || err.code === 406
-        || /上传视频过快/.test(err.message)
-      )) {
+      if (!isUploadTooFastError(err)) throw err
+      const voucher = extractGaiaVoucher(err)
+      if (!voucher) {
         throw new BiliError(
-          'B 站触发上传频控（HTTP 406 / code 601）：请先在创作中心网页端手动上传一次视频并完成人机验证，或稍后再试；插件不会自动绕过验证码。',
+          'B 站触发上传频控（HTTP 406 / code 601），但响应没有返回可用的 v_voucher，无法启动人机验证：请先在创作中心网页端手动上传一次视频，或稍后再试；插件不会绕过风控。',
           { stage: '申请上传凭据', code: 601, retryable: true, httpStatus: 406 },
         )
       }
-      throw err
+      const griskId = await this._verifyGaiaVoucher(voucher, signal)
+      try {
+        body = await this._preupload({ ...params, gaia_vtoken: griskId }, signal, griskId)
+      } catch (retryErr) {
+        if (isUploadTooFastError(retryErr)) {
+          throw new BiliError(
+            '已在验证窗口完成人机验证，但 B 站仍返回上传频控（HTTP 406 / code 601）。请等待一段时间后再试；插件不会绕过风控。',
+            { stage: '申请上传凭据', code: 601, retryable: true, httpStatus: 406 },
+          )
+        }
+        throw retryErr
+      }
     }
     if (body.OK !== 1) throw bodyFailure(body, '申请上传凭据')
     const chunkSize = Number(body.chunk_size)
@@ -525,6 +727,181 @@ export class BiliClient {
       throw new BiliError('申请上传凭据失败：chunk_size 非法', { stage: 'preupload' })
     }
     return body
+  }
+
+  async _preupload(params, signal, griskId) {
+    const headers = this.headers({ Referer: 'https://www.bilibili.com/' })
+    if (griskId) headers.Cookie = `${this.cookie}; x-bili-gaia-vtoken=${griskId}`
+    return requestJson(`${TICKET_API}?${headerUrl(params).slice(1)}`, {
+      method: 'GET',
+      headers,
+    }, { stage: '申请上传凭据', timeoutMs: 30000, signal, trace: this.trace })
+  }
+
+  async _verifyGaiaVoucher(voucher, signal) {
+    const stage = '人机验证'
+    if (typeof this.captchaSolver !== 'function') {
+      throw new BiliError(
+        'B 站要求完成人机验证（HTTP 406 / code 601），但当前插件没有可用的验证窗口实现。请在创作中心网页端手动上传一次，或稍后再试。',
+        { stage, code: 601, httpStatus: 406, retryable: true },
+      )
+    }
+    const registerForm = new URLSearchParams({ v_voucher: voucher, csrf: this.csrf })
+    const register = await requestJson(GAIA_REGISTER_API, {
+      method: 'POST',
+      headers: this.headers({
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://www.bilibili.com/',
+        Origin: 'https://www.bilibili.com',
+      }),
+      body: registerForm,
+    }, { stage: '人机验证注册', timeoutMs: 30000, signal, trace: this.trace })
+    if (register.code !== 0) {
+      throw new BiliError(
+        `人机验证注册失败：${[register.code, register.message].filter(Boolean).join(' ')}`,
+        { stage, code: typeof register.code === 'number' ? register.code : undefined },
+      )
+    }
+    const token = register.data?.token
+    const kind = register.data?.type
+    let solved
+    if (kind === 'sms') {
+      const tel = register.data?.sms?.tel
+      if (!token || !tel) {
+        throw new BiliError(
+          '短信验证注册失败：B 站响应缺少 token 或手机号，请稍后再试。',
+          { stage, code: 601, httpStatus: 406 },
+        )
+      }
+      try {
+        solved = await this.captchaSolver({
+          mode: 'sms',
+          token: String(token),
+          tel: String(tel),
+          timeoutMs: this.captchaTimeoutMs,
+          signal,
+          sendSms: () => this._sendGaiaSms(String(token), signal),
+          verifySms: (code) => this._validateGaiaSms(String(token), code, signal),
+        })
+      } catch (err) {
+        if (err?.name === 'AbortError') throw abortError()
+        throw new BiliError(`短信验证未完成：${err?.message || err}`, {
+          stage,
+          code: 601,
+          httpStatus: 406,
+          retryable: true,
+        })
+      }
+      const verifiedToken = typeof solved?.token === 'string' ? solved.token.trim() : ''
+      if (!verifiedToken) {
+        throw new BiliError('短信验证未返回有效的验证凭据', { stage, code: 601, httpStatus: 406 })
+      }
+      return verifiedToken
+    }
+    const geetest = register.data?.geetest
+    const gt = geetest?.gt
+    const challenge = geetest?.challenge
+    if (kind !== 'geetest' || !gt || !challenge || !token) {
+      throw new BiliError(
+        `人机验证注册失败：当前风控类型（${kind || '未知'}）暂不支持或缺少必要参数，请稍后再试。`,
+        { stage, code: 601, httpStatus: 406 },
+      )
+    }
+    try {
+      solved = await this.captchaSolver({
+        mode: 'geetest',
+        gt: String(gt),
+        challenge: String(challenge),
+        token: String(token),
+        timeoutMs: this.captchaTimeoutMs,
+        signal,
+      })
+    } catch (err) {
+      if (err?.name === 'AbortError') throw abortError()
+      throw new BiliError(`人机验证未完成：${err?.message || err}`, {
+        stage,
+        code: 601,
+        httpStatus: 406,
+        retryable: true,
+      })
+    }
+    const validate = typeof solved?.validate === 'string' ? solved.validate.trim() : ''
+    const seccode = typeof solved?.seccode === 'string' ? solved.seccode.trim() : ''
+    if (!validate || !seccode) {
+      throw new BiliError('人机验证未返回完整的 validate / seccode', { stage, code: 601 })
+    }
+    const validateForm = new URLSearchParams({
+      challenge: String(challenge),
+      token: String(token),
+      validate,
+      seccode,
+      csrf: this.csrf,
+    })
+    const validation = await requestJson(GAIA_VALIDATE_API, {
+      method: 'POST',
+      headers: this.headers({
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://www.bilibili.com/',
+        Origin: 'https://www.bilibili.com',
+      }),
+      body: validateForm,
+    }, { stage: '人机验证确认', timeoutMs: 30000, signal, trace: this.trace })
+    if (validation.code !== 0 || Number(validation.data?.is_valid) !== 1) {
+      throw new BiliError(
+        `人机验证未通过：${[validation.code, validation.message].filter(Boolean).join(' ') || '验证结果无效'}`,
+        { stage, code: typeof validation.code === 'number' ? validation.code : undefined },
+      )
+    }
+    // B 站网页端 CaptchaLoader 在 v1 校验通过后，会把注册时拿到的 token
+    // 作为 gaia_vtoken 使用（而不是校验响应里的 grisk_id）。
+    return String(token)
+  }
+
+  async _sendGaiaSms(token, signal) {
+    const stage = '发送短信验证码'
+    const response = await requestJson(GAIA_SEND_MSG_API, {
+      method: 'POST',
+      headers: this.headers({
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://www.bilibili.com/',
+        Origin: 'https://www.bilibili.com',
+      }),
+      body: new URLSearchParams({ token, csrf: this.csrf }),
+    }, { stage, timeoutMs: 30000, signal, trace: this.trace })
+    if (response.code !== 0) {
+      throw new BiliError(
+        `发送短信验证码失败：${[response.code, response.message].filter(Boolean).join(' ') || 'B 站未返回原因'}`,
+        { stage, code: typeof response.code === 'number' ? response.code : undefined },
+      )
+    }
+    const cooldown = Number(
+      response.data?.sms?.cooldown_time
+      ?? response.data?.cooldown_time
+      ?? response.data?.sms?.interval
+      ?? 60,
+    )
+    return { cooldownTime: Number.isFinite(cooldown) && cooldown > 0 ? Math.ceil(cooldown) : 60 }
+  }
+
+  async _validateGaiaSms(token, code, signal) {
+    const stage = '短信验证确认'
+    const validation = await requestJson(GAIA_VALIDATE_API, {
+      method: 'POST',
+      headers: this.headers({
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://www.bilibili.com/',
+        Origin: 'https://www.bilibili.com',
+      }),
+      body: new URLSearchParams({ code: String(code), token, csrf: this.csrf }),
+    }, { stage, timeoutMs: 30000, signal, trace: this.trace })
+    if (validation.code !== 0 || Number(validation.data?.is_valid) !== 1) {
+      throw new BiliError(
+        `短信验证未通过：${[validation.code, validation.message].filter(Boolean).join(' ') || '验证码不正确或已过期'}`,
+        { stage, code: typeof validation.code === 'number' ? validation.code : undefined },
+      )
+    }
+    // 与 B 站网页端 CaptchaLoader 的 v1 校验保持一致：校验通过后使用注册 token。
+    return token
   }
 
   async _openSession(uploadUrl, auth, bizId, chunkSize, fileSize, signal) {
@@ -543,7 +920,7 @@ export class BiliClient {
         Referer: 'https://www.bilibili.com/',
         Origin: 'https://www.bilibili.com',
       }),
-    }, { stage: '开启分片会话', timeoutMs: 30000, signal })
+    }, { stage: '开启分片会话', timeoutMs: 30000, signal, trace: this.trace })
     if (body.OK !== 1 || !body.upload_id) {
       throw bodyFailure(body, '开启分片会话')
     }
@@ -565,7 +942,7 @@ export class BiliClient {
     for (let attempt = 1; attempt <= PART_RETRIES; attempt += 1) {
       if (signal?.aborted) throw abortError()
       try {
-        const res = await fetchWithTimeout(`${uploadUrl}?${params}`, {
+        const { res, text } = await tracedFetch(`${uploadUrl}?${params}`, {
           method: 'PUT',
           headers: {
             'User-Agent': BROWSER_UA,
@@ -575,8 +952,14 @@ export class BiliClient {
             Referer: 'https://www.bilibili.com/',
           },
           body: blob,
-        }, 240000, signal)
-        const text = await res.text()
+        }, {
+          stage: '上传分片',
+          timeoutMs: 240000,
+          signal,
+          trace: this.trace,
+          binaryBody: true,
+          attempt,
+        })
         if (res.ok) {
           const marker = text.trim()
           if (marker === '' || /MULTIPART_PUT_SUCCESS/i.test(marker)) {
@@ -589,7 +972,7 @@ export class BiliClient {
         if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) break
       } catch (err) {
         if (signal?.aborted) throw abortError()
-        lastError = networkMessage(err)
+        lastError = err?.message || networkMessage(err)
       }
       if (attempt < PART_RETRIES) await delay(this.retryBackoffMs, signal)
     }
@@ -685,7 +1068,7 @@ export class BiliClient {
         Origin: 'https://www.bilibili.com',
       }),
       body: JSON.stringify({ parts }),
-    }, { stage: '合并分片', timeoutMs: 60000, signal })
+    }, { stage: '合并分片', timeoutMs: 60000, signal, trace: this.trace })
     if (body.OK !== 1) throw bodyFailure(body, '合并分片')
     const key = body.key || ticket?.upos_uri
     const filenameBase = uploadFilenameFromKey(key)
@@ -741,7 +1124,7 @@ export class BiliClient {
         Origin: 'https://member.bilibili.com',
       }),
       body: JSON.stringify(payload),
-    }, { stage: '提交稿件', timeoutMs: 60000, signal })
+    }, { stage: '提交稿件', timeoutMs: 60000, signal, trace: this.trace })
     if (body.code !== 0) throw bodyFailure(body, '提交稿件')
     const data = body.data || {}
     if (!data.bvid) {

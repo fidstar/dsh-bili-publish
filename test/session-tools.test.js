@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { apply, inject, name } from '../index.js'
 import { browserCandidates, findBrowserExecutable } from '../src/browser-login.js'
@@ -180,6 +183,71 @@ test('bili_publish 未登录时返回结构化、脱敏的失败结果', async (
   assert.equal(result.error.stage, 'auth')
   assert.match(result.error.message, /尚未登录 B 站/)
   assert.deepEqual(Object.keys(result).sort(), ['error', 'ok', 'status'])
+})
+
+test('bili_upload trace=true 返回脱敏的逐请求追踪，并在失败文本中展示', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-bili-trace-'))
+  const video = path.join(dir, 'trace.mp4')
+  await fs.writeFile(video, 'abcd')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url === 'https://api.bilibili.com/x/web-interface/nav') {
+      return jsonResponse({
+        code: 0,
+        data: {
+          isLogin: true,
+          mid: 42,
+          uname: '测试账号',
+          wbi_img: {
+            img_url: 'https://x/7cd084941338484aae1ad9425b84077c.png',
+            sub_url: 'https://x/4932caff0ff746eab6f01bf08b70ac45.png',
+          },
+        },
+      })
+    }
+    if (url.startsWith('https://member.bilibili.com/x/vupre/web/archive/types/predict')) {
+      return jsonResponse({
+        code: 0,
+        data: [{ id: 231, name: '计算机技术', human_type: { id: 123 } }],
+      })
+    }
+    if (url.startsWith('https://member.bilibili.com/preupload')) {
+      return new Response(JSON.stringify({
+        code: 601,
+        message: '您上传视频过快，请您稍作休息后再继续',
+      }), { status: 406, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`测试收到了未预期的请求：${url}`)
+  }
+  try {
+    const { ctx } = fakeCtx({ kind: 'grant', payload: validSession() })
+    const tools = buildTools(ctx)
+    const upload = tools.find((tool) => tool.name === 'bili_upload')
+    const result = await upload.execute(
+      { video, title: '追踪测试', tags: ['DSH'], trace: true },
+      { signal: new AbortController().signal },
+    )
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error.code, 601)
+    assert.equal(result.trace.length, 3)
+    assert.deepEqual(result.trace.map((event) => event.stage), ['账号检查', '预测稿件分区', '申请上传凭据'])
+    assert.equal(result.trace[0].headers.Cookie, '***')
+    assert.equal(result.trace[2].status, 406)
+    assert.equal(result.trace[2].responseBody.code, 601)
+    const serialized = JSON.stringify(result)
+    assert.doesNotMatch(serialized, /SESSDATA=sess|bili_jct=csrf|"csrf":"csrf"|csrf=csrf/)
+    assert.match(serialized, /csrf=\*\*\*/)
+    const text = upload.output.render({}, result)[0].text
+    assert.match(text, /请求追踪/)
+    assert.match(text, /HTTP 406/)
+    assert.match(text, /"code":601/)
+    assert.doesNotMatch(text, /SESSDATA=sess|bili_jct=csrf/)
+  } finally {
+    globalThis.fetch = originalFetch
+    await fs.rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('凭据异常内容会在工具错误中脱敏', async () => {

@@ -19,7 +19,7 @@ DeepSeek Harness（DSH）原生 B 站视频投稿插件：把 B 站创作中心�
 - 登录浏览器使用临时 profile，登录结束（成功、超时或失败）后关闭并删除，不读写你平时的 Edge / Chrome 资料。
 - 上传与投稿请求放在 Node 侧：先预上传，再对 UPOS 分片 PUT（失败重试），合并后提交；不需要用户打开着浏览器。
 - 仅使用 Node 内置模块，无 npm 运行时依赖；要求 Node `^22.19.0 || >=24` 和 DSH `>=0.4.0-rc.1 <0.5.0-0`。
-- 遇到 B 站上传频控 `HTTP 406 / code 601（您上传视频过快）` 时直接停止，并在错误中提示需要人工在网页端完成一次上传验证；不会自动绕过验证码。
+- 遇到 B 站上传频控 `HTTP 406 / code 601（您上传视频过快）` 时，会读取响应里的 `v_voucher`，请求 B 站人机验证注册接口，并按 B 站下发的风控类型打开独立的本地验证窗口：极验拼图/滑块由用户亲手完成；短信验证由用户亲手点击“发送验证码”并输入手机收到的验证码。验证通过后携带 `gaia_vtoken` 重试一次预上传；超时、取消或验证未通过都会停止并返回明确错误。插件不自动识别或绕过验证码。
 
 ## 安装方式
 
@@ -84,8 +84,38 @@ DSH 会弹出独立的 Edge 窗口（没有 Edge 时尝试 Chrome）。在窗口
 | `tid` | 否 | 自动预测分区失败时的兜底分区 ID，默认 231（计算机技术）。 |
 | `dynamic` | 否 | 发布时的动态文案。 |
 | `noReprint` | 否 | 是否禁止转载，默认 `false`。 |
+| `trace` | 否 | 设为 `true` 时，结果附带脱敏后的逐请求追踪，并在工具文本中展示。默认 `false`。 |
 
 成功返回 `ok: true`、`status: "submitted"`、`bvid`、`aid`、`url` 等。**提交成功不等于稿件立刻公开**：B 站可能进入审核，状态与最终分区以创作中心为准。
+
+### 5. 遇到 `code 601` 时的人机验证
+
+调用 `bili_upload` 或 `bili_publish` 后，如果预上传返回 `HTTP 406 / code 601` 且带有 `detail.v_voucher`，插件会：
+
+1. 调用 `https://api.bilibili.com/x/gaia-vgate/v1/register`，按返回的 `type` 走对应验证：
+   - `geetest`：获取 `gt` / `challenge` / `token`，用 Edge 或 Chrome 打开本机验证页，由用户完成极验官方脚本（`https://static.geetest.com/static/tools/gt.js`）的验证，再提交 `validate` / `seccode` 到 `https://api.bilibili.com/x/gaia-vgate/v1/validate`；
+   - `sms`：页面展示脱敏手机号，用户点击“发送验证码”后插件调用 `https://api.bilibili.com/x/gaia-vgate/v1/sendMsg`，用户输入短信验证码后提交到 `/validate`。
+2. 两种验证都只由用户亲手完成；本地验证页只监听 `127.0.0.1`，路径带随机串，默认 5 分钟内有效，拿到结果后立即关闭服务。
+3. v1 `/validate` 通过后，插件按 B 站网页端 `CaptchaLoader` 的做法，把已验证的注册 `token` 作为 `gaia_vtoken`，同时写入 `x-bili-gaia-vtoken` Cookie，重试一次预上传。若仍返回 601，本次调用直接失败，不会循环请求。
+
+验证码必须由本人完成；**后台无人值守的自动化任务遇到 601 时会停在等待验证这一步**，此时应把错误告知使用者，或让任务只在登录有效且未触发风控时自动发布。
+
+### 6. 查看插件发出的请求（排查用）
+
+在 `bili_upload` 或 `bili_publish` 的参数里加 `"trace": true`：
+
+```json
+{
+  "video": "C:\\path\\to\\video.mp4",
+  "title": "测试视频",
+  "tags": ["DSH", "B站"],
+  "trace": true
+}
+```
+
+工具会按发生顺序返回 `trace` 数组，并渲染成可读文本。每条记录包含 `stage`、`method`、`url`、`headers`、`requestBody`、`status`、`responseHeaders`、`responseBody`、`elapsedMs`（失败时还会有 `error`）；失败时也会保留已经发生的请求，例如预上传返回 `HTTP 406 / code 601` 时的原始响应体。追踪只记录实际发出的请求，不会额外请求或绕过验证。
+
+脱敏范围：`Cookie`、`x-upos-auth`、`csrf`、`w_rid`、`upload_id`/`uploadId`、响应里的 `auth`、`token`、`v_voucher`、`grisk_id`、`gaia_vtoken`、`validate`、`seccode` 以及短信验证码等字段统一替换为 `***`；封面 base64 只显示 MIME 和字符数；二进制分片只显示字节数，不输出视频内容。调试文本可以直接用于排查，但仍建议不要把整段追踪随意公开发布。
 
 ## 在 DSH 自动化任务里使用
 
@@ -97,7 +127,7 @@ DSH 会弹出独立的 Edge 窗口（没有 Edge 时尝试 Chrome）。在窗口
 
 - 视频的绝对路径或查找规则、标题/简介/标签的生成规则；
 - 是否允许真正提交（只上传用 `bili_upload`，真投稿用 `bili_publish`）；
-- 失败处理：特别是 `code 601 / HTTP 406` 上传频控、登录过期，不要循环调用；
+- 失败处理：特别是 `code 601 / HTTP 406` 上传频控、登录过期，不要循环调用。601 的验证窗口需要真人操作，纯后台任务不能把它当作无人值守可自动恢复的步骤；
 - 去重规则，避免重复投稿。
 
 真实调用时工具会阻塞等待上传和提交（视频越大耗时越久），工具超时预算为 30 分钟。
@@ -106,11 +136,13 @@ DSH 会弹出独立的 Edge 窗口（没有 Edge 时尝试 Chrome）。在窗口
 
 已验证：
 
-- 16 项单元测试全部通过：`node --test test/bili-api.test.js test/session-tools.test.js`。
-  覆盖 WBI 签名公开向量、输入校验、预上传解析与网页端参数对齐、3 并发分片完整投稿、分片 5xx 重试、分片 HTTP 200 响应体校验、406/601 频控识别、提交缺 `bvid` 报错、Cookie 过滤与过期计算、DSH 凭据读写、工具注册、未登录/已登录/登出、错误脱敏、浏览器候选路径。
+- 22 项单元测试全部通过：`node --test test/bili-api.test.js test/session-tools.test.js`。
+  覆盖 WBI 签名公开向量、输入校验、预上传解析与网页端参数对齐、3 并发分片完整投稿、分片 5xx 重试、分片 HTTP 200 响应体校验、406/601 频控识别、601 带 `v_voucher` 时的极验注册 → 用户完成验证 → 验证确认 → 带已验证 token 重试的完整链路、短信验证（发送短信 → 用户输入验证码 → 验证确认 → 重试）链路与本地短信验证页、验证超时处理、本地极验页脚本与结果收集、提交缺 `bvid` 报错、Cookie 过滤与过期计算、DSH 凭据读写、工具注册、未登录/已登录/登出、错误脱敏、浏览器候选路径，以及 `trace: true` 的逐请求追踪与脱敏。
 - 在验证环境中，插件已安装进 DSH desktop profile，4 个工具能从会话中真实调用。
 - 已用一个真实 B 站账号完成登录流程：`bili_login` 打开独立 Edge 窗口并保存凭据，`bili_account` 能正常返回账号状态。
-- 真实 `bili_upload` 请求已发到 B 站创作中心预上传接口，但被 B 站风控拦截：`HTTP 406 / code 601 您上传视频过快，请您稍作休息后再继续`。在网页端手动上传并验证后，插件多次重试仍返回相同拦截。**因此尚未完成真实视频的上传/提交，也未产生任何 B 站稿件或拿到 BV 号。**
+- 真实流程曾多次触发 `HTTP 406 / code 601 您上传视频过快`；该账号通过网页端与人工验证解除风控后，2026-12-30 01:41 的 `bili_upload` 与 01:42 的 `bili_publish` 均调用成功。
+- 真实投稿结果：标题「DSH 插件上传测试」，分区「软件应用」（tid=230），稿件号 `av117870814109657`，BV 号 `BV1N82uzqE9d`，视频地址 <https://www.bilibili.com/video/BV1N82uzqE9d>。本次插件自动完成预上传 → 分片上传 → 合并 → 提交，且 `bili_publish` 返回了 BV 号。
+- 说明：最后一次 601 注册响应要求短信验证；人工解除风控后，插件未再次进入 601 分支。因此极验/短信两条 601 验证链路目前由单元测试覆盖，并用真实 601 响应验证了注册接口解析，但真实短信发送与输入尚未走完整链路。
 
 遇到 601 时建议：
 
@@ -126,6 +158,7 @@ src/bili-api.js          B 站接口客户端：WBI 签名、分区预测、封�
 src/session.js           凭据读写、Cookie 过滤、账号检查、DSH 凭据记录序列化
 src/tools.js             工具 schema、参数校验、路径解析、输出渲染和脱敏
 src/browser-login.js     独立 Edge/Chrome 登录窗口 + CDP Cookie 捕获
+src/gaia-captcha.js      601 人机验证：本地极验/短信验证页面 + 等待用户完成 + 收集验证结果
 test/bili-api.test.js    接口客户端、频控识别和上传流程测试
 test/session-tools.test.js 凭据、工具注册和账号工具测试
 cordis.patch.yml         DSH 组合包补丁

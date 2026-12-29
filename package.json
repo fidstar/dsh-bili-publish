@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-publish",
-  "version": "0.1.1",
+  "version": "0.1.4",
   "description": "DeepSeek Harness 原生 B 站视频投稿插件：用独立登录窗口获取创作中心 Cookie，安全存入 DSH 凭据库，通过 B 站 UPOS 分片上传并提交稿件。",
   "license": "MIT",
   "author": "fidstar",

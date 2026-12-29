@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { BiliClient, BiliError, isAbortError, validatePublishInput } from './bili-api.js'
 import { captureBrowserCookies } from './browser-login.js'
+import { openGaiaVerification } from './gaia-captcha.js'
 import { checkBiliAccount, deleteBiliSession, readBiliSession } from './session.js'
 
 function textRender(title, renderBody) {
@@ -153,6 +154,10 @@ function makePublishOutputSchema() {
       submitted: { type: 'boolean' },
       warnings: { type: 'array', items: { type: 'string' } },
       note: { type: 'string' },
+      trace: {
+        type: 'array',
+        items: { type: 'object' },
+      },
       error: ERROR_SCHEMA,
     },
   }
@@ -170,24 +175,58 @@ function renderAccount(value) {
   return `B 站账号操作失败：${value.error?.message || '未知错误'}`
 }
 
+function renderTrace(trace) {
+  if (!Array.isArray(trace) || trace.length === 0) return ''
+  const lines = ['', '请求追踪（Cookie、CSRF、auth 等凭据已隐藏）：']
+  const limit = 100
+  for (const event of trace.slice(0, limit)) {
+    lines.push(
+      `#${event.seq ?? '?'} [${event.stage || '请求'}] ${event.method || ''} ${event.url || ''}`.trim(),
+    )
+    if (event.attempt !== undefined) lines.push(`  尝试：第 ${event.attempt} 次`)
+    if (event.headers) lines.push(`  请求头：${JSON.stringify(event.headers)}`)
+    if (event.requestBody !== undefined) lines.push(`  请求体：${JSON.stringify(event.requestBody)}`)
+    if (event.status !== undefined) {
+      lines.push(`  响应：HTTP ${event.status}（${event.elapsedMs ?? '?'} ms）`)
+    }
+    if (event.responseHeaders) lines.push(`  响应头：${JSON.stringify(event.responseHeaders)}`)
+    if (event.error) lines.push(`  错误：${event.error}`)
+    if (event.responseBody !== undefined) {
+      const body = typeof event.responseBody === 'string'
+        ? event.responseBody
+        : JSON.stringify(event.responseBody)
+      lines.push(`  响应体：${body}`)
+    }
+  }
+  if (trace.length > limit) {
+    lines.push(`……其余 ${trace.length - limit} 条请查看结构化结果里的 trace`)
+  }
+  return lines.join('\n')
+}
+
 function renderPublish(value) {
-  if (!value.ok) return `B 站投稿失败：${value.error?.message || '未知错误'}`
-  if (value.status === 'uploaded_not_submitted') {
-    return [
+  let body
+  if (!value.ok) {
+    body = `B 站投稿失败：${value.error?.message || '未知错误'}`
+  } else if (value.status === 'uploaded_not_submitted') {
+    body = [
       `视频已上传但未提交稿件：${value.title}`,
       `视频：${value.video}（${value.size} 字节，bizId=${value.bizId}）`,
       `临时文件名：${value.filename}`,
       value.note,
     ].filter(Boolean).join('\n')
+  } else {
+    body = [
+      `B 站投稿成功：${value.title}`,
+      value.url ? `视频地址：${value.url}` : (value.bvid ? `BV 号：${value.bvid}` : ''),
+      `账号：${value.account?.uname || ''}（UID ${value.account?.uid ?? ''}）`,
+      `分区：${value.partitionName || value.tid}（tid=${value.tid}）`,
+      value.aid !== undefined ? `稿件号：av${value.aid}` : '',
+      value.warnings?.length ? `提醒：${value.warnings.join('；')}` : '',
+    ].filter(Boolean).join('\n')
   }
-  return [
-    `B 站投稿成功：${value.title}`,
-    value.url ? `视频地址：${value.url}` : (value.bvid ? `BV 号：${value.bvid}` : ''),
-    `账号：${value.account?.uname || ''}（UID ${value.account?.uid ?? ''}）`,
-    `分区：${value.partitionName || value.tid}（tid=${value.tid}）`,
-    value.aid !== undefined ? `稿件号：av${value.aid}` : '',
-    value.warnings?.length ? `提醒：${value.warnings.join('；')}` : '',
-  ].filter(Boolean).join('\n')
+  const trace = renderTrace(value.trace)
+  return trace ? `${body}\n${trace}` : body
 }
 
 export function buildTools(ctx) {
@@ -292,7 +331,7 @@ export function buildTools(ctx) {
     },
     {
       name: 'bili_upload',
-      description: '把本地视频上传到 B 站创作中心（仅上传，不提交稿件）。通常不需要单独调用，bili_publish 会自动完成上传和投稿。',
+      description: '把本地视频上传到 B 站创作中心（仅上传，不提交稿件）。遇到 HTTP 406 / code 601 上传频控时，会打开本地验证窗口，需由用户手动完成极验人机验证后自动重试。通常不需要单独调用，bili_publish 会自动完成上传和投稿。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -304,6 +343,7 @@ export function buildTools(ctx) {
           desc: { type: 'string', description: '视频简介，可留空' },
           cover: { type: 'string', description: '封面图片路径（PNG/JPG/WebP），可留空' },
           tid: { type: 'integer', description: '分区 ID，只在自动预测分区失败时兜底使用，默认 231' },
+          trace: { type: 'boolean', description: '为 true 时在结果里返回脱敏后的逐请求追踪，便于查看发了哪些请求、每步返回了什么（默认 false）' },
         },
       },
       output: { schema: makePublishOutputSchema(), render: textRender('bili_upload', renderPublish) },
@@ -311,17 +351,21 @@ export function buildTools(ctx) {
       isConcurrencySafe: () => false,
       async execute(rawArgs, exec) {
         const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
+        const trace = args.trace ? [] : undefined
         try {
-          const result = await publishFromArgs(ctx, args, exec, { submit: false })
-          return { ...result, status: 'uploaded_not_submitted' }
+          const result = await publishFromArgs(ctx, args, exec, {
+            submit: false,
+            onTrace: trace ? (event) => trace.push(event) : undefined,
+          })
+          return { ...result, status: 'uploaded_not_submitted', ...(trace ? { trace } : {}) }
         } catch (err) {
-          return fail(err, exec)
+          return fail(err, exec, trace ? { trace } : {})
         }
       },
     },
     {
       name: 'bili_publish',
-      description: '把本地视频投稿发布到 B 站：检查登录、预测分区、上传视频（可选封面）、用 WBI 签名调用创作中心投稿接口。视频较长时耗时会超过普通工具调用，请设置足够的工具超时并等待结果，不要重复调用。',
+      description: '把本地视频投稿发布到 B 站：检查登录、预测分区、上传视频（可选封面）、用 WBI 签名调用创作中心投稿接口。遇到 HTTP 406 / code 601 上传频控时，会打开本地验证窗口，需由用户手动完成极验人机验证后自动重试。视频较长或需要人工验证时耗时会超过普通工具调用，请设置足够的工具超时并等待结果，不要重复调用。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -335,6 +379,7 @@ export function buildTools(ctx) {
           tid: { type: 'integer', description: '分区 ID，只在自动预测分区失败时兜底使用，默认 231' },
           dynamic: { type: 'string', description: '发布时的动态文案，可留空' },
           noReprint: { type: 'boolean', description: '是否禁止转载，默认 false（允许转载）' },
+          trace: { type: 'boolean', description: '为 true 时在结果里返回脱敏后的逐请求追踪，便于查看发了哪些请求、每步返回了什么（默认 false）' },
         },
       },
       output: { schema: makePublishOutputSchema(), render: textRender('bili_publish', renderPublish) },
@@ -342,11 +387,15 @@ export function buildTools(ctx) {
       isConcurrencySafe: () => false,
       async execute(rawArgs, exec) {
         const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
+        const trace = args.trace ? [] : undefined
         try {
-          const result = await publishFromArgs(ctx, args, exec, { submit: true })
-          return { ...result, status: 'submitted' }
+          const result = await publishFromArgs(ctx, args, exec, {
+            submit: true,
+            onTrace: trace ? (event) => trace.push(event) : undefined,
+          })
+          return { ...result, status: 'submitted', ...(trace ? { trace } : {}) }
         } catch (err) {
-          return fail(err, exec)
+          return fail(err, exec, trace ? { trace } : {})
         }
       },
     },
@@ -359,7 +408,7 @@ export function buildTools(ctx) {
   }))
 }
 
-async function publishFromArgs(ctx, args, exec, { submit }) {
+async function publishFromArgs(ctx, args, exec, { submit, onTrace }) {
   const cwd = workingDir(ctx, exec)
   const videoPath = resolveFromCwd(args.video, cwd)
   if (!videoPath) throw new BiliError('video 不能为空：请提供本地视频文件路径', { stage: 'validate' })
@@ -369,7 +418,11 @@ async function publishFromArgs(ctx, args, exec, { submit }) {
   if (!session) {
     throw new BiliError('尚未登录 B 站：请先调用 bili_login 完成登录', { stage: 'auth' })
   }
-  const client = new BiliClient(session)
+  const client = new BiliClient({
+    ...session,
+    onTrace,
+    captchaSolver: openGaiaVerification,
+  })
   let lastPercent = -1
   const progress = (event) => {
     if (!event || typeof event !== 'object') return
