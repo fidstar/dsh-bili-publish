@@ -1,0 +1,7 @@
+# dsh-bili-publish 组合包补丁：把 B 站视频投稿插件挂载进当前 profile。
+# 登录 Cookie 不写在这里，由 bili_login 工具存入 DSH 凭据库。
+#
+- insert:
+    - id: dsh-bili-publish
+      name: 'dsh-bili-publish'
+      config: {}
